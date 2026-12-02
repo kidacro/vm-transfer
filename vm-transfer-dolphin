@@ -1,0 +1,9 @@
+#!/bin/bash
+# vm-transfer-dolphin - Dolphin front end for vm-transfer.
+# Usage: vm-transfer-dolphin <move|copy> <vmid|name> <file>...
+
+set -uo pipefail
+
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || exit 1
+export VM_TRANSFER_UI=dolphin
+exec "$script_dir/vm-transfer-gui" "$@"

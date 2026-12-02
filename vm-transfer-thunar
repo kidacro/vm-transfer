@@ -1,0 +1,9 @@
+#!/bin/bash
+# vm-transfer-thunar - Thunar front end for vm-transfer.
+# Usage: vm-transfer-thunar <move|copy> <vmid|name> <file>...
+
+set -uo pipefail
+
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || exit 1
+export VM_TRANSFER_UI=thunar
+exec "$script_dir/vm-transfer-gui" "$@"

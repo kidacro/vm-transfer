@@ -1,0 +1,357 @@
+#!/bin/bash
+# vm-transfer-gui - shared file-manager front end for vm-transfer (move or copy).
+# Invoked by vm-transfer-thunar or vm-transfer-dolphin.
+# Usage: vm-transfer-gui <move|copy> <vmid|name> <file>...
+
+set -uo pipefail
+
+UI=${VM_TRANSFER_UI:-thunar}
+case "$UI" in
+  thunar|dolphin) ;;
+  *)
+    printf 'vm-transfer-gui: unknown UI: %s\n' "$UI" >&2
+    exit 2
+    ;;
+esac
+
+case "$UI" in
+  thunar)
+    SETTINGS_PREFIX=THUNAR
+    DIALOG_ORDER=(zenity yad kdialog gxmessage xmessage)
+    NOTIFY_ORDER=(notify-send dunstify gdbus kdialog)
+    ;;
+  dolphin)
+    SETTINGS_PREFIX=DOLPHIN
+    DIALOG_ORDER=(kdialog zenity yad gxmessage xmessage)
+    NOTIFY_ORDER=(notify-send dunstify gdbus kdialog)
+    ;;
+esac
+
+# Print the accepted invocation; called when arguments are missing.
+usage() {
+  printf 'Usage: vm-transfer-%s <move|copy> <vmid|name> <file>...\n' "$UI"
+}
+
+# Print a prefixed error and exit; used for setup failures before any file is touched.
+die() { printf 'vm-transfer-%s: %s\n' "$UI" "$*" >&2; exit 1; }
+
+# Delete the temporary directory holding the failure log; registered as an EXIT trap.
+cleanup() { rm -rf -- "$tmp"; }
+
+MOVE_CONFIRM=auto
+DIALOG=auto
+NOTIFY=auto
+DIALOG_TOOL=none
+NOTIFY_TOOL=none
+tmp=""
+
+# Load UI defaults from `vm-transfer --ui-settings`; failures are ignored so
+# this wrapper still works with an older CLI. Environment overrides win.
+load_ui_settings() {
+  local line key value out
+  if ! out=$("$VM_TRANSFER" --ui-settings 2>/dev/null); then
+    return 0
+  fi
+  while IFS='=' read -r key value; do
+    case "$key" in
+      "${SETTINGS_PREFIX}_MOVE_CONFIRM") MOVE_CONFIRM=$value ;;
+      "${SETTINGS_PREFIX}_DIALOG") DIALOG=$value ;;
+      "${SETTINGS_PREFIX}_NOTIFY") NOTIFY=$value ;;
+    esac
+  done <<< "$out"
+  [[ -z ${VM_TRANSFER_MOVE_CONFIRM:-} ]] || MOVE_CONFIRM=$VM_TRANSFER_MOVE_CONFIRM
+  [[ -z ${VM_TRANSFER_DIALOG:-} ]] || DIALOG=$VM_TRANSFER_DIALOG
+  [[ -z ${VM_TRANSFER_NOTIFY:-} ]] || NOTIFY=$VM_TRANSFER_NOTIFY
+}
+
+# Reject unknown settings rather than silently changing confirmation behavior.
+validate_settings() {
+  case "$MOVE_CONFIRM" in
+    require|auto|off) ;;
+    *) die "${SETTINGS_PREFIX}_MOVE_CONFIRM must be require, auto, or off: $MOVE_CONFIRM" ;;
+  esac
+  case "$DIALOG" in
+    auto|zenity|yad|kdialog|gxmessage|xmessage|tty|none) ;;
+    *) die "${SETTINGS_PREFIX}_DIALOG must be auto, zenity, yad, kdialog, gxmessage, xmessage, tty, or none: $DIALOG" ;;
+  esac
+  case "$NOTIFY" in
+    auto|notify-send|dunstify|gdbus|kdialog|none) ;;
+    *) die "${SETTINGS_PREFIX}_NOTIFY must be auto, notify-send, dunstify, gdbus, kdialog, or none: $NOTIFY" ;;
+  esac
+}
+
+# Print the first available command in the given list, or return failure.
+first_available() {
+  local candidate
+  for candidate in "$@"; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Report whether prompts and output can use a controlling terminal.
+have_tty() {
+  [[ -t 0 ]] && return 0
+  { : < /dev/tty; } 2>/dev/null
+}
+
+# Select an auto-detected, explicitly named, tty, or disabled dialog tool.
+resolve_dialog() {
+  local chosen
+  case "$DIALOG" in
+    auto)
+      if chosen=$(first_available "${DIALOG_ORDER[@]}"); then
+        DIALOG_TOOL=$chosen
+      elif have_tty; then
+        DIALOG_TOOL=tty
+      else
+        DIALOG_TOOL=none
+      fi
+      ;;
+    none) DIALOG_TOOL=none ;;
+    tty)
+      if have_tty; then
+        DIALOG_TOOL=tty
+      else
+        DIALOG_TOOL=none
+        log_warning 'tty dialog requested but no terminal is available; using log output'
+      fi
+      ;;
+    *)
+      command -v "$DIALOG" >/dev/null 2>&1 || die "dialog tool not found: $DIALOG"
+      DIALOG_TOOL=$DIALOG
+      ;;
+  esac
+}
+
+# Select a notification tool; any notification failure is ignored later.
+resolve_notifier() {
+  local chosen
+  case "$NOTIFY" in
+    auto)
+      if chosen=$(first_available "${NOTIFY_ORDER[@]}"); then
+        NOTIFY_TOOL=$chosen
+      else
+        NOTIFY_TOOL=none
+      fi
+      ;;
+    none) NOTIFY_TOOL=none ;;
+    *)
+      command -v "$NOTIFY" >/dev/null 2>&1 || die "notification tool not found: $NOTIFY"
+      NOTIFY_TOOL=$NOTIFY
+      ;;
+  esac
+}
+
+# Report a safety-relevant message on stderr and in a state log file.
+log_warning() {
+  local message=$1
+  local dir=${XDG_STATE_HOME:-${HOME:-/tmp}/.local/state}/vm-transfer
+  printf 'vm-transfer-%s: %s\n' "$UI" "$message" >&2
+  if mkdir -p -- "$dir" 2>/dev/null; then
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$message" >> "$dir/$UI.log" 2>/dev/null || true
+  fi
+}
+
+# Append failure details to the state log when no dialog can display them.
+persist_failures() {
+  local file=$1
+  local dir=${XDG_STATE_HOME:-${HOME:-/tmp}/.local/state}/vm-transfer
+  mkdir -p -- "$dir" 2>/dev/null || return 0
+  printf '\n--- vm-transfer failures ---\n' >> "$dir/$UI.log" 2>/dev/null || return 0
+  cat -- "$file" >> "$dir/$UI.log" 2>/dev/null || return 0
+}
+
+# Ask for confirmation with the selected tool; only an explicit Yes succeeds.
+confirm_move() {
+  local text=$1 rc answer
+  case "$DIALOG_TOOL" in
+    zenity)
+      zenity --question --no-markup --default-cancel \
+        --title="Move to VM $target" --text="$text" && return 0
+      return 1
+      ;;
+    yad)
+      yad --question --no-markup --default-cancel \
+        --title="Move to VM $target" --text="$text" && return 0
+      return 1
+      ;;
+    kdialog)
+      kdialog --title "Move to VM $target" --yesno "$text"
+      rc=$?
+      return "$rc"
+      ;;
+    gxmessage)
+      gxmessage -center -title "Move to VM $target" \
+        -buttons 'Yes:0,No:2,Cancel:3' -default 'Cancel' "$text"
+      rc=$?
+      return "$rc"
+      ;;
+    xmessage)
+      xmessage -center -title "Move to VM $target" \
+        -buttons 'Yes:0,No:2,Cancel:3' -default 'Cancel' "$text"
+      rc=$?
+      return "$rc"
+      ;;
+    tty)
+      printf '%s\n' "$text" > /dev/tty || return 1
+      printf 'Type yes to continue, anything else to cancel: ' > /dev/tty || return 1
+      answer=
+      IFS= read -r answer < /dev/tty || return 1
+      [[ "$answer" == yes || "$answer" == y ]] && return 0
+      return 1
+      ;;
+    none) return 1 ;;
+  esac
+}
+
+# Show the failure log with the selected tool, or report it through text output.
+show_failures() {
+  local file=$1
+  case "$DIALOG_TOOL" in
+    zenity)
+      zenity --text-info --title='vm-transfer: failures' \
+        --filename="$file" --width=800 --height=400 || true
+      ;;
+    yad)
+      yad --text-info --title='vm-transfer: failures' \
+        --filename="$file" --width=800 --height=400 || true
+      ;;
+    kdialog)
+      kdialog --title 'vm-transfer: failures' --textbox "$file" 800 400 || true
+      ;;
+    gxmessage)
+      gxmessage -center -title 'vm-transfer: failures' -file "$file" \
+        -buttons 'OK:0' -default 'OK' || true
+      ;;
+    xmessage)
+      xmessage -center -title 'vm-transfer: failures' -file "$file" \
+        -buttons 'OK:0' -default 'OK' || true
+      ;;
+    tty | none)
+      cat -- "$file" >&2 || true
+      persist_failures "$file"
+      ;;
+  esac
+}
+
+# Send the result summary through the selected notifier; never fatal.
+notify_result() {
+  local urgency=$1 summary=$2 byte=1
+  case "$NOTIFY_TOOL" in
+    notify-send)
+      notify-send -u "$urgency" 'vm-transfer' "$summary" || true
+      ;;
+    dunstify)
+      dunstify -u "$urgency" 'vm-transfer' "$summary" || true
+      ;;
+    gdbus)
+      [[ "$urgency" == critical ]] && byte=2
+      [[ "$urgency" == low ]] && byte=0
+      gdbus call --session --dest org.freedesktop.Notifications \
+        --object-path /org/freedesktop/Notifications \
+        --method org.freedesktop.Notifications.Notify \
+        vm-transfer 0 '' 'vm-transfer' "$summary" '[]' \
+        "{\"urgency\":<byte $byte>}" 5000 >/dev/null 2>&1 || true
+      ;;
+    kdialog)
+      kdialog --passivepopup "$summary" 5 || true
+      ;;
+    none) : ;;
+  esac
+}
+
+[[ $# -ge 3 ]] || { usage; exit 2; }
+mode=$1 target=$2
+shift 2
+files=("$@")
+
+[[ $mode == move || $mode == copy ]] || die "unknown mode: $mode (expected move or copy)"
+
+VM_TRANSFER=${VM_TRANSFER:-}
+if [[ -z "$VM_TRANSFER" ]]; then
+  VM_TRANSFER=$(command -v vm-transfer || true)
+elif [[ "$VM_TRANSFER" != */* ]]; then
+  VM_TRANSFER=$(command -v "$VM_TRANSFER" || true)
+fi
+[[ -n "$VM_TRANSFER" ]] || die 'cannot find vm-transfer; set VM_TRANSFER or put it on PATH'
+[[ -x "$VM_TRANSFER" ]] || die "not executable: $VM_TRANSFER"
+
+load_ui_settings
+validate_settings
+resolve_dialog
+resolve_notifier
+
+# Validate the target up front so a typo fails before the confirmation dialog.
+target_list=$("$VM_TRANSFER" --list) || die 'cannot read vm-transfer targets'
+target_lc=${target,,}
+valid=0
+while read -r id name; do
+  [[ $target_lc == "$id" || $target_lc == "${name,,}" ]] && valid=1
+done <<< "$target_list"
+(( valid )) || die "unknown VM target: $target"
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/vm-transfer-$UI.XXXXXX") || die 'cannot create temporary directory'
+trap cleanup EXIT
+
+if [[ $mode == move ]]; then
+  text="Move ${#files[@]} selected item(s) to VM $target?"$'\n\n'
+  text+='The source will be DELETED after verification.'$'\n\n'
+  for f in "${files[@]}"; do
+    text+="$f"$'\n'
+  done
+
+  case "$MOVE_CONFIRM" in
+    off)
+      log_warning "move confirmation disabled by ${SETTINGS_PREFIX}_MOVE_CONFIRM=off for VM $target (${#files[@]} item(s))"
+      ;;
+    require)
+      [[ "$DIALOG_TOOL" != none ]] || die "move requires confirmation but no dialog tool is available; install zenity, yad, kdialog, gxmessage or xmessage, or set ${SETTINGS_PREFIX}_MOVE_CONFIRM=auto/off"
+      confirm_move "$text" || exit 0
+      ;;
+    auto)
+      if [[ "$DIALOG_TOOL" == none ]]; then
+        log_warning "no dialog tool available; proceeding with move to VM $target (${#files[@]} item(s)) without confirmation"
+      else
+        confirm_move "$text" || exit 0
+      fi
+      ;;
+  esac
+fi
+
+pass=0
+fail=0
+: > "$tmp/failures"
+
+# Handle one path at a time: a failure is logged but does not stop later items.
+for f in "${files[@]}"; do
+  if [[ $mode == copy ]]; then
+    if output=$("$VM_TRANSFER" --copy "$target" "$f" 2>&1); then
+      pass=$((pass + 1))
+    else
+      rc=$?
+      fail=$((fail + 1))
+      printf 'FAILED: %s (exit %s)\n%s\n\n' "$f" "$rc" "$output" >> "$tmp/failures"
+    fi
+  else
+    if output=$("$VM_TRANSFER" "$target" "$f" 2>&1); then
+      pass=$((pass + 1))
+    else
+      rc=$?
+      fail=$((fail + 1))
+      printf 'FAILED: %s (exit %s)\n%s\n\n' "$f" "$rc" "$output" >> "$tmp/failures"
+    fi
+  fi
+done
+
+# Always notify with the counts; show the detailed failure log when needed.
+summary="VM $target: $mode finished; $pass succeeded, $fail failed."
+if (( fail )); then
+  notify_result critical "$summary"
+  show_failures "$tmp/failures"
+else
+  notify_result normal "$summary"
+fi

@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""vm-transfer-gen-thunar - generate Thunar custom actions from vm-transfer targets."""
+import argparse
+import os
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape
+
+BEGIN = "<!-- BEGIN vm-transfer generated -->"
+END = "<!-- END vm-transfer generated -->"
+
+
+def default_uca():
+    """Return the default uca.xml path (XDG_CONFIG_HOME or ~/.config)."""
+    xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(
+        os.path.expanduser("~"), ".config")
+    return os.path.join(xdg, "Thunar", "uca.xml")
+
+
+def tool_path(value, name):
+    """Resolve an executable option to an absolute path.
+
+    Uses PATH lookup when value is empty or a bare name, expands ~ for paths,
+    and raises RuntimeError with an actionable message if the result is
+    missing or not executable.
+    """
+    if not value:
+        found = shutil.which(name)
+        if not found:
+            raise RuntimeError(
+                "cannot find {}; set the matching option or put it on PATH".format(name))
+        value = found
+    elif os.sep in value:
+        value = os.path.abspath(os.path.expanduser(value))
+    else:
+        found = shutil.which(value)
+        if not found:
+            raise RuntimeError("cannot find {}: {}".format(name, value))
+        value = found
+    if not os.path.isfile(value):
+        raise RuntimeError("not a file: {}".format(value))
+    if not os.access(value, os.X_OK):
+        raise RuntimeError("not executable: {}".format(value))
+    return value
+
+
+def targets(vm_transfer, config):
+    """Return [(id, name), ...] from `vm-transfer --list`.
+
+    Forwards --config when one was supplied, skips malformed output lines,
+    and fails when the CLI reports no targets.
+    """
+    command = [vm_transfer]
+    if config:
+        command += ["--config", config]
+    command.append("--list")
+    out = subprocess.check_output(command, text=True)
+    result = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        vm_id, name = parts
+        if not vm_id.isdigit():
+            continue
+        result.append((vm_id, name))
+    if not result:
+        raise RuntimeError("{} --list returned no targets".format(vm_transfer))
+    return result
+
+
+def action(mode, vm_id, name, thunar):
+    """Build one Thunar <action> for a target in move or copy mode.
+
+    The unique-id is derived from mode and VM ID so regeneration is stable;
+    command and description are XML-escaped before being embedded.
+    """
+    submenu = "Move to VM" if mode == "move" else "Copy to VM"
+    verb = "Move" if mode == "move" else "Copy"
+    detail = ("sources deleted after verification" if mode == "move"
+              else "sources kept after verification")
+    label = escape("{} ({})".format(name, vm_id))
+    command = "{} {} {} %F".format(
+        shlex.quote(thunar), shlex.quote(mode), shlex.quote(name))
+    desc = escape("{} selected items to VM {}; {}".format(verb, name, detail))
+    uid = 1787000000000 + (0 if mode == "move" else 1000) + int(vm_id)
+    return "\n".join([
+        "<action>",
+        "\t<icon>network-server</icon>",
+        "\t<name>{}</name>".format(label),
+        "\t<submenu>{}</submenu>".format(submenu),
+        "\t<unique-id>{}</unique-id>".format(uid),
+        "\t<command>{}</command>".format(escape(command)),
+        "\t<description>{}</description>".format(desc),
+        "\t<range></range>",
+        "\t<patterns>*</patterns>",
+        "\t<startup-notify/>",
+        "\t<directories/>",
+        "\t<other-files/>",
+        "\t<text-files/>",
+        "\t<image-files/>",
+        "\t<audio-files/>",
+        "\t<video-files/>",
+        "</action>",
+    ])
+
+
+def block(target_list, thunar):
+    """Render all actions: move entries first, then copy, sorted by numeric ID."""
+    lines = []
+    for mode in ("move", "copy"):
+        for vm_id, name in sorted(target_list, key=lambda item: int(item[0])):
+            lines.append(action(mode, vm_id, name, thunar))
+    return "\n".join(lines) + "\n"
+
+
+def parse_args():
+    """Parse CLI options, using environment variables as defaults."""
+    parser = argparse.ArgumentParser(
+        description="Generate Thunar custom actions from vm-transfer targets.")
+    parser.add_argument("--config", default=os.environ.get("VM_TRANSFER_CONFIG"),
+                        help="vm-transfer config file to use for the target list")
+    parser.add_argument("--vm-transfer", default=os.environ.get("VM_TRANSFER"),
+                        help="vm-transfer executable (default: VM_TRANSFER or PATH)")
+    parser.add_argument("--thunar", default=os.environ.get("VM_TRANSFER_THUNAR"),
+                        help="vm-transfer-thunar executable for generated actions")
+    parser.add_argument("--uca", default=os.environ.get("UCA"),
+                        help="Thunar uca.xml path (default: XDG config or UCA)")
+    return parser.parse_args()
+
+
+def main():
+    """Regenerate the Thunar actions in uca.xml.
+
+    Replaces only the marked generated block, validates the XML before and
+    after editing, and swaps in the new file atomically with its original
+    permissions preserved.
+    """
+    args = parse_args()
+    vm_transfer = tool_path(args.vm_transfer, "vm-transfer")
+    thunar = tool_path(args.thunar, "vm-transfer-thunar")
+    uca = os.path.abspath(os.path.expanduser(args.uca or default_uca()))
+
+    target_list = targets(vm_transfer, args.config)
+    if not os.path.isfile(uca):
+        raise RuntimeError("missing {}".format(uca))
+    with open(uca, "r", encoding="utf-8") as handle:
+        original = handle.read()
+    ET.fromstring(original)
+
+    generated = block(target_list, thunar)
+    if (BEGIN in original and END in original
+            and original.index(BEGIN) < original.index(END)):
+        head, rest = original.split(BEGIN, 1)
+        _, tail = rest.split(END, 1)
+        updated = head + BEGIN + "\n" + generated + END + tail
+    else:
+        marker = "</actions>"
+        pos = original.rfind(marker)
+        if pos < 0:
+            raise RuntimeError("{} has no </actions> element".format(uca))
+        prefix = original[:pos]
+        if not prefix.endswith("\n"):
+            prefix += "\n"
+        updated = prefix + BEGIN + "\n" + generated + END + "\n" + original[pos:]
+
+    ET.fromstring(updated)
+    info = os.stat(uca)
+    directory = os.path.dirname(uca)
+    fd, temporary = tempfile.mkstemp(prefix=".uca.xml.", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(updated)
+        os.chmod(temporary, stat.S_IMODE(info.st_mode))
+        os.replace(temporary, uca)
+    except BaseException:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+        raise
+    print("vm-transfer-gen-thunar: wrote {} actions to {}".format(
+        len(target_list) * 2, uca))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        print("vm-transfer-gen-thunar: {}".format(exc), file=sys.stderr)
+        sys.exit(1)

@@ -1,0 +1,8 @@
+# Editor and OS files
+.DS_Store
+*.swp
+*~
+
+# Python bytecode from the menu generators
+__pycache__/
+*.pyc

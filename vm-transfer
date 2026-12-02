@@ -1,0 +1,850 @@
+#!/bin/bash
+# vm-transfer - move or copy a file or directory to a configured VM.
+# Usage: vm-transfer [--config PATH] [--list]
+#        vm-transfer [--config PATH] --ui-settings
+#        vm-transfer [--config PATH] [--copy] <vmid|name> <source> [destination-directory]
+
+set -uo pipefail
+
+WORKROOT=${TMPDIR:-/tmp}/vm-transfer
+CHUNK=900000
+PVE_HOST=
+SCP_HOST=
+EXEC_BACKEND=pve
+EXEC_HOST=
+LIBVIRT_TIMEOUT=300
+
+# File-manager wrapper defaults; overridable in the config file.
+THUNAR_MOVE_CONFIRM=auto
+THUNAR_DIALOG=auto
+THUNAR_NOTIFY=auto
+DOLPHIN_MOVE_CONFIRM=auto
+DOLPHIN_DIALOG=auto
+DOLPHIN_NOTIFY=auto
+
+declare -A NAME2ID CFG_NAME CFG_USER CFG_DEST CFG_MODE CFG_GUEST_STAGE CFG_LOCAL_STAGE
+declare -A CFG_PVE_HOST CFG_SCP_HOST CFG_EXEC_BACKEND CFG_EXEC_HOST CFG_EXEC_DOMAIN CFG_EXEC_TEMPLATE
+
+# Shell snippets sent to the guest or remote host as `sh -c <snippet> sh <args>`:
+#   GUEST_FIX        $1 = destination path, $2 = owning user
+#   GUEST_MANIFEST   $1 = destination path, $2 = root path stripped from each entry
+#   REMOTE_MANIFEST  same as GUEST_MANIFEST, used for scp transfers
+GUEST_FIX='chown -R "$2:$2" "$1" && find "$1" -type d -exec chmod 0755 {} + && find "$1" -type f -exec chmod 0644 {} +'
+GUEST_MANIFEST='find "$1" -type f -printf "%p\n" | LC_ALL=C sort | while IFS= read -r f; do printf "%s\t%s\n" "${f#"$2/"}" "$(sha256sum "$f" | cut -d" " -f1)"; done'
+REMOTE_MANIFEST='find "$1" -type f -printf "%p\n" | LC_ALL=C sort | while IFS= read -r f; do printf "%s\t%s\n" "${f#"$2/"}" "$(sha256sum "$f" | cut -d" " -f1)"; done'
+
+CONFIG_PATH=""
+KEEP_SOURCE=0
+UI_SETTINGS=0
+TARGET_COUNT=0
+UUID=""
+workdir=""
+
+# Print a prefixed error and exit; used for unrecoverable CLI/config problems.
+die() { printf 'vm-transfer: %s\n' "$*" >&2; exit 1; }
+
+# Print the accepted command forms, including --list, --ui-settings and --copy.
+usage() {
+  printf 'Usage: vm-transfer [--config PATH] [--list]\n'
+  printf '       vm-transfer [--config PATH] --ui-settings\n'
+  printf '       vm-transfer [--config PATH] [--copy] <vmid|name> <source> [destination-directory]\n'
+  printf 'Run "vm-transfer --list" to see configured targets.\n'
+}
+
+# Register one target from the sourced config file.
+# Args: id, name, user, absolute destination, transport mode, then key=value options.
+# Checks field syntax here and stores values in the global CFG_* arrays;
+# cross-field rules are checked later by validate_targets once all targets are loaded.
+vm_target() {
+  (( $# >= 5 )) || die 'vm_target: expected id, name, user, destination, and mode'
+
+  local id=$1 name=$2 user=$3 dest=$4 mode=$5
+  shift 5
+  local key value
+  local -A opts=()
+
+  [[ "$id" =~ ^(0|[1-9][0-9]*)$ ]] || die "VM $id: id must be a non-negative integer without leading zeros"
+  [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || die "VM $id: name may only contain letters, digits, dot, underscore, and dash: $name"
+  [[ -n "$user" ]] || die "VM $id: user must not be empty"
+  [[ "$dest" == /* ]] || die "VM $id: destination must be an absolute path: $dest"
+
+  case "$mode" in
+    virtiofs|qga|scp) ;;
+    *) die "VM $id: unknown transport mode: $mode" ;;
+  esac
+
+  [[ -z "${CFG_USER[$id]+x}" ]] || die "duplicate VM id: $id"
+  local name_key=${name,,}
+  [[ -z "${NAME2ID[$name_key]+x}" ]] || die "duplicate VM name: $name"
+
+  for value in "$@"; do
+    [[ "$value" == *=* ]] || die "VM $id: invalid option '$value' (expected key=value)"
+    key=${value%%=*}
+    value=${value#*=}
+    [[ -n "$key" ]] || die "VM $id: option name must not be empty"
+    case "$key" in
+      guest_stage|local_stage|pve_host|host|exec_backend|exec_host|exec_domain|exec_template) ;;
+      *) die "VM $id: unknown option '$key'" ;;
+    esac
+    [[ -z "${opts[$key]+x}" ]] || die "VM $id: duplicate option '$key'"
+    opts[$key]=$value
+  done
+
+  NAME2ID[$name_key]=$id
+  TARGET_COUNT=$((TARGET_COUNT + 1))
+  CFG_NAME[$id]=$name
+  CFG_USER[$id]=$user
+  CFG_DEST[$id]=$dest
+  CFG_MODE[$id]=$mode
+  CFG_GUEST_STAGE[$id]=${opts[guest_stage]-}
+  CFG_LOCAL_STAGE[$id]=${opts[local_stage]-}
+  CFG_PVE_HOST[$id]=${opts[pve_host]-}
+  CFG_SCP_HOST[$id]=${opts[host]-}
+  CFG_EXEC_BACKEND[$id]=${opts[exec_backend]-}
+  CFG_EXEC_HOST[$id]=${opts[exec_host]-}
+  CFG_EXEC_DOMAIN[$id]=${opts[exec_domain]-}
+  CFG_EXEC_TEMPLATE[$id]=${opts[exec_template]-}
+}
+
+# Print config paths in discovery order, one per line.
+# An explicit --config is handled by resolve_config before this list is consulted.
+config_candidates() {
+  if [[ -n "${VM_TRANSFER_CONFIG:-}" ]]; then
+    printf '%s\n' "$VM_TRANSFER_CONFIG"
+  fi
+  if [[ -n "${XDG_CONFIG_HOME:-}" ]]; then
+    printf '%s\n' "$XDG_CONFIG_HOME/vm-transfer/vm-transfer.conf"
+  elif [[ -n "${HOME:-}" ]]; then
+    printf '%s\n' "$HOME/.config/vm-transfer/vm-transfer.conf"
+  fi
+  printf '%s\n' /etc/vm-transfer.conf
+}
+
+# Set CONFIG_PATH from --config, then config_candidates (env, XDG/HOME, /etc).
+# Exits with a pointer to the example config when no file is found.
+resolve_config() {
+  local candidate
+  if [[ -n "$CONFIG_PATH" ]]; then
+    [[ -f "$CONFIG_PATH" ]] || die "config file not found: $CONFIG_PATH"
+    return 0
+  fi
+  while IFS= read -r candidate; do
+    if [[ -n "$candidate" && -f "$candidate" ]]; then
+      CONFIG_PATH=$candidate
+      return 0
+    fi
+  done < <(config_candidates)
+  die 'no config found; copy examples/vm-transfer.conf to ~/.config/vm-transfer/vm-transfer.conf or set VM_TRANSFER_CONFIG'
+}
+
+# Return the effective guest-exec backend: target exec_backend, else global EXEC_BACKEND.
+# Called via command substitution, so output must stay a single token.
+exec_backend_for() {
+  local id=$1 backend=${CFG_EXEC_BACKEND[$id]-}
+  printf '%s' "${backend:-$EXEC_BACKEND}"
+}
+
+# Return the SSH destination for the pve backend.
+# Fallback order: target pve_host, target exec_host, PVE_HOST, then EXEC_HOST.
+pve_host_for() {
+  local id=$1 host=${CFG_PVE_HOST[$id]-}
+  [[ -n "$host" ]] || host=${CFG_EXEC_HOST[$id]-}
+  [[ -n "$host" ]] || host=$PVE_HOST
+  [[ -n "$host" ]] || host=$EXEC_HOST
+  printf '%s' "$host"
+}
+
+# Return the SSH destination for ssh/libvirt/custom backends: target exec_host,
+# else global EXEC_HOST. Empty when the backend is local.
+exec_host_for() {
+  local id=$1 host=${CFG_EXEC_HOST[$id]-}
+  [[ -n "$host" ]] || host=$EXEC_HOST
+  printf '%s' "$host"
+}
+
+# Return the libvirt domain to query: exec_domain, else target name, else numeric ID.
+exec_domain_for() {
+  local id=$1 domain=${CFG_EXEC_DOMAIN[$id]-}
+  [[ -n "$domain" ]] || domain=${CFG_NAME[$id]-}
+  [[ -n "$domain" ]] || domain=$id
+  printf '%s' "$domain"
+}
+
+# Return the target's custom exec_template, or empty when unset.
+# validate_backend requires one whenever the custom backend is selected.
+exec_template_for() {
+  local id=$1
+  printf '%s' "${CFG_EXEC_TEMPLATE[$id]-}"
+}
+
+# Return the SSH destination for scp: target host, else global SCP_HOST.
+scp_host_for() {
+  local id=$1 host=${CFG_SCP_HOST[$id]-}
+  printf '%s' "${host:-$SCP_HOST}"
+}
+
+# Check that guest-exec options agree with the selected backend.
+# pve needs a host, ssh needs exec_host, custom needs exec_template, and local
+# accepts none of those settings; pve_host is rejected on non-pve backends.
+# Called from validate_targets; exits on the first problem.
+validate_backend() {
+  local id=$1 backend=$2 host template
+
+  case "$backend" in
+    pve)
+      host=$(pve_host_for "$id")
+      [[ -n "$host" ]] || die "VM $id: pve backend requires pve_host, exec_host, PVE_HOST, or EXEC_HOST"
+      ;;
+    ssh)
+      [[ -z "${CFG_PVE_HOST[$id]-}" ]] || die "VM $id: pve_host is only valid with the pve backend"
+      host=$(exec_host_for "$id")
+      [[ -n "$host" ]] || die "VM $id: ssh backend requires exec_host or global EXEC_HOST"
+      ;;
+    libvirt)
+      [[ -z "${CFG_PVE_HOST[$id]-}" ]] || die "VM $id: pve_host is only valid with the pve backend"
+      ;;
+    local)
+      [[ -z "${CFG_PVE_HOST[$id]-}${CFG_EXEC_HOST[$id]-}" ]] || die "VM $id: local backend does not use hosts"
+      [[ -z "${CFG_EXEC_DOMAIN[$id]-}${CFG_EXEC_TEMPLATE[$id]-}" ]] || die "VM $id: local backend does not use exec_domain or exec_template"
+      ;;
+    custom)
+      [[ -z "${CFG_PVE_HOST[$id]-}" ]] || die "VM $id: pve_host is only valid with the pve backend"
+      template=$(exec_template_for "$id")
+      [[ -n "$template" ]] || die "VM $id: custom backend requires exec_template"
+      ;;
+  esac
+}
+
+# Validate global settings and every registered target after sourcing the config.
+# Checks absolute paths and required/unsupported options per transport and
+# backend; performs no network access and exits on the first problem.
+validate_targets() {
+  local id mode backend scp_host
+  (( TARGET_COUNT > 0 )) || die "no targets defined in $CONFIG_PATH"
+
+  [[ "$WORKROOT" == /* ]] || die "WORKROOT must be an absolute path: $WORKROOT"
+  [[ "$CHUNK" =~ ^[1-9][0-9]*$ ]] || die "CHUNK must be a positive integer: $CHUNK"
+  [[ "$LIBVIRT_TIMEOUT" =~ ^[1-9][0-9]*$ ]] || die "LIBVIRT_TIMEOUT must be a positive integer: $LIBVIRT_TIMEOUT"
+  case "$EXEC_BACKEND" in
+    pve|ssh|libvirt|local|custom) ;;
+    *) die "unknown global exec_backend: $EXEC_BACKEND" ;;
+  esac
+
+  for id in "${!CFG_MODE[@]}"; do
+    mode=${CFG_MODE[$id]}
+    backend=$(exec_backend_for "$id")
+    case "$backend" in
+      pve|ssh|libvirt|local|custom) ;;
+      *) die "VM $id: unknown exec_backend: $backend" ;;
+    esac
+
+    case "$mode" in
+      virtiofs)
+        [[ -n "${CFG_GUEST_STAGE[$id]-}" ]] || die "VM $id: virtiofs requires guest_stage"
+        [[ -n "${CFG_LOCAL_STAGE[$id]-}" ]] || die "VM $id: virtiofs requires local_stage"
+        [[ "${CFG_GUEST_STAGE[$id]}" == /* ]] || die "VM $id: guest_stage must be an absolute path: ${CFG_GUEST_STAGE[$id]}"
+        [[ "${CFG_LOCAL_STAGE[$id]}" == /* ]] || die "VM $id: local_stage must be an absolute path: ${CFG_LOCAL_STAGE[$id]}"
+        [[ -z "${CFG_SCP_HOST[$id]-}" ]] || die "VM $id: virtiofs does not use host"
+        validate_backend "$id" "$backend"
+        ;;
+      qga)
+        [[ -z "${CFG_GUEST_STAGE[$id]-}${CFG_LOCAL_STAGE[$id]-}${CFG_SCP_HOST[$id]-}" ]] || die "VM $id: qga does not use guest_stage, local_stage, or host"
+        validate_backend "$id" "$backend"
+        ;;
+      scp)
+        scp_host=${CFG_SCP_HOST[$id]:-$SCP_HOST}
+        [[ -n "$scp_host" ]] || die "VM $id: scp requires host or global SCP_HOST"
+        [[ -z "${CFG_GUEST_STAGE[$id]-}${CFG_LOCAL_STAGE[$id]-}${CFG_PVE_HOST[$id]-}${CFG_EXEC_BACKEND[$id]-}${CFG_EXEC_HOST[$id]-}${CFG_EXEC_DOMAIN[$id]-}${CFG_EXEC_TEMPLATE[$id]-}" ]] || die "VM $id: scp does not use guest-exec options"
+        ;;
+    esac
+  done
+}
+
+# Validate the file-manager UI settings loaded from the config file.
+# Invalid values are errors rather than silent fallbacks, because they control
+# whether a destructive move asks for confirmation.
+validate_ui_setting() {
+  local name=$1 value=$2
+  case "$name" in
+    *_MOVE_CONFIRM)
+      case "$value" in
+        require|auto|off) ;;
+        *) die "$name must be require, auto, or off: $value" ;;
+      esac
+      ;;
+    *_DIALOG)
+      case "$value" in
+        auto|zenity|yad|kdialog|gxmessage|xmessage|tty|none) ;;
+        *) die "$name must be auto, zenity, yad, kdialog, gxmessage, xmessage, tty, or none: $value" ;;
+      esac
+      ;;
+    *_NOTIFY)
+      case "$value" in
+        auto|notify-send|dunstify|gdbus|kdialog|none) ;;
+        *) die "$name must be auto, notify-send, dunstify, gdbus, kdialog, or none: $value" ;;
+      esac
+      ;;
+  esac
+}
+
+validate_ui_settings() {
+  local name
+  for name in THUNAR_MOVE_CONFIRM DOLPHIN_MOVE_CONFIRM \
+              THUNAR_DIALOG DOLPHIN_DIALOG \
+              THUNAR_NOTIFY DOLPHIN_NOTIFY; do
+    validate_ui_setting "$name" "${!name}"
+  done
+}
+
+# Resolve, source, and validate the config file.
+# Sourcing executes shell code, so the file must be trusted; validation runs
+# before any transfer begins.
+load_config() {
+  resolve_config
+  # shellcheck disable=SC1090
+  source "$CONFIG_PATH" || die "cannot source config: $CONFIG_PATH"
+  validate_ui_settings
+  validate_targets
+}
+
+# Print the UI settings as KEY=value lines for the GUI wrappers.
+# Keeping this in the CLI avoids duplicating config discovery in the wrappers.
+show_ui_settings() {
+  local name
+  for name in THUNAR_MOVE_CONFIRM THUNAR_DIALOG THUNAR_NOTIFY \
+              DOLPHIN_MOVE_CONFIRM DOLPHIN_DIALOG DOLPHIN_NOTIFY; do
+    printf '%s=%s\n' "$name" "${!name}"
+  done
+}
+
+# Print "id name" pairs sorted numerically.
+# This is the contract consumed by the menu generators and GUI wrappers.
+list_targets() {
+  local id name
+  for name in "${!NAME2ID[@]}"; do
+    id=${NAME2ID[$name]}
+    printf '%s %s\n' "$id" "$name"
+  done | sort -n
+}
+
+# Complete a verified transfer: report the result and delete the source only
+# in move mode (KEEP_SOURCE is off). Reached only after manifests match, so a
+# verification failure always leaves the source in place.
+finish_success() {
+  local id=$1 src=$2
+  if (( KEEP_SOURCE )); then
+    printf 'VM %s: verified; keeping source (copy mode)\n' "$id"
+  else
+    printf 'VM %s: verified; deleting source\n' "$id"
+    rm -rf -- "$src"
+  fi
+}
+
+# Remove the active staging directory on EXIT.
+# Each transport sets workdir before creating files, so interrupted runs
+# leave no staged copy behind.
+cleanup() {
+  if [[ -n "$workdir" && -d "$workdir" ]]; then
+    rm -rf -- "$workdir"
+  fi
+}
+trap cleanup EXIT
+
+# Render argv into one shell-quoted word string with printf %q.
+# Used when a remote command must be passed as a single string (ssh and custom
+# templates).
+shell_command() {
+  local a out=""
+  for a in "$@"; do
+    out+=" $(printf '%q' "$a")"
+  done
+  printf '%s' "${out# }"
+}
+
+# Run a command inside the VM with `qm guest exec` on the pve host.
+# Args: id, use_stdin flag, then guest argv. use_stdin adds --pass-stdin 1 and
+# forwards stdin. Parses the JSON response, forwards captured stdout/stderr,
+# and returns the guest's exit code.
+guest_exec_pve() {
+  local id=$1 use_stdin=$2 host a cmd="qm guest exec $id" json
+  host=$(pve_host_for "$id")
+  [[ -n "$host" ]] || { printf 'vm-transfer: no pve host configured for VM %s\n' "$id" >&2; return 1; }
+  (( use_stdin )) && cmd+=" --pass-stdin 1"
+  shift 2
+  for a in "$@"; do cmd+=" $(printf '%q' "$a")"; done
+
+  if ! json=$(ssh -o ClearAllForwardings=yes "$host" "$cmd"); then
+    printf '%s\n' "$json" >&2
+    return 1
+  fi
+
+  printf '%s' "$json" | python3 -c 'import json,sys
+try:
+    d = json.load(sys.stdin)
+except Exception as exc:
+    sys.stderr.write("invalid qm guest exec response: %s\n" % exc)
+    sys.exit(1)
+sys.stdout.write(d.get("out-data", "") or "")
+sys.stderr.write(d.get("err-data", "") or "")
+sys.exit(int(d.get("exitcode", 1)))'
+}
+
+# Run a command directly on the guest over SSH.
+# Args: id (used to resolve exec_host) then guest argv; shell_command quotes
+# argv into the single command string expected by ssh.
+guest_exec_ssh() {
+  local id=$1 host cmd
+  host=$(exec_host_for "$id")
+  [[ -n "$host" ]] || { printf 'vm-transfer: no ssh exec host configured for VM %s\n' "$id" >&2; return 1; }
+  shift
+  cmd=$(shell_command "$@")
+  ssh -o BatchMode=yes "$host" "$cmd"
+}
+
+# Run guest argv as a local command; used when this machine receives the files.
+guest_exec_local() {
+  "$@"
+}
+
+# Render the target's exec_template with its placeholders and run it via bash -c.
+# Args: id, use_stdin flag, then guest argv. {cmd_arg} is substituted before
+# {cmd} so the shorter token cannot be rewritten inside the longer one. The
+# rendered result is trusted shell code from the config file.
+guest_exec_custom() {
+  local id=$1 use_stdin=$2 template host domain name cmd cmd_arg rendered
+  shift 2
+  template=$(exec_template_for "$id")
+  host=$(exec_host_for "$id")
+  domain=$(exec_domain_for "$id")
+  name=${CFG_NAME[$id]-}
+  cmd=$(shell_command "$@")
+  cmd_arg=$(printf '%q' "$cmd")
+
+  rendered=$(python3 - "$template" "$id" "$name" "$host" "$domain" "$cmd" "$cmd_arg" "$use_stdin" <<'PY'
+import shlex
+import sys
+
+template, vm_id, name, host, domain, cmd, cmd_arg, use_stdin = sys.argv[1:9]
+for key, value in (
+    ("{cmd_arg}", cmd_arg),
+    ("{cmd}", cmd),
+    ("{id}", shlex.quote(vm_id)),
+    ("{name}", shlex.quote(name)),
+    ("{host}", shlex.quote(host)),
+    ("{domain}", shlex.quote(domain)),
+    ("{stdin}", shlex.quote(use_stdin)),
+):
+    template = template.replace(key, value)
+sys.stdout.write(template)
+PY
+  ) || return 1
+
+  bash -c "$rendered"
+}
+
+# Send one QEMU guest-agent JSON command with virsh, locally or over SSH.
+# Args: domain, optional SSH host, JSON payload; domain and JSON are quoted
+# for the remote form.
+libvirt_qga() {
+  local domain=$1 host=$2 json=$3
+  if [[ -n "$host" ]]; then
+    ssh -o BatchMode=yes "$host" \
+      "virsh qemu-agent-command $(printf '%q' "$domain") $(printf '%q' "$json")"
+  else
+    virsh qemu-agent-command "$domain" "$json"
+  fi
+}
+
+# Run a command through QEMU guest-exec via virsh.
+# Builds the guest-exec payload (base64-encoded stdin when requested), reads
+# the returned PID, then polls guest-exec-status every 0.1 seconds up to
+# LIBVIRT_TIMEOUT times. Decodes out/err data and returns the guest exit code.
+guest_exec_libvirt() {
+  local id=$1 use_stdin=$2 domain host input_b64="" exec_json pid_json pid attempt
+  local status_json response
+  shift 2
+  domain=$(exec_domain_for "$id")
+  host=$(exec_host_for "$id")
+
+  if (( use_stdin )); then
+    input_b64=$(python3 -c 'import base64,sys; sys.stdout.write(base64.b64encode(sys.stdin.buffer.read()).decode("ascii"))') || return 1
+  fi
+
+  exec_json=$(python3 - "$input_b64" "$@" <<'PY'
+import json
+import sys
+
+input_b64, *argv = sys.argv[1:]
+args = {
+    "path": argv[0],
+    "arg": argv[1:],
+    "capture-output": True,
+}
+if input_b64:
+    args["input-data"] = input_b64
+print(json.dumps({"execute": "guest-exec", "arguments": args},
+                 separators=(",", ":")))
+PY
+  ) || return 1
+
+  pid_json=$(libvirt_qga "$domain" "$host" "$exec_json") || return 1
+  pid=$(printf '%s' "$pid_json" | python3 -c 'import json,sys
+try:
+    d = json.load(sys.stdin)
+except Exception as exc:
+    sys.stderr.write("invalid virsh guest-exec response: %s\n" % exc)
+    sys.exit(1)
+if "error" in d:
+    sys.stderr.write("virsh guest-exec error: %s\n" % d["error"])
+    sys.exit(1)
+r = d.get("return") or {}
+if "pid" not in r:
+    sys.stderr.write("virsh guest-exec response has no pid\n")
+    sys.exit(1)
+print(r["pid"])') || return 1
+
+  status_json=$(python3 -c 'import json,sys; print(json.dumps({"execute":"guest-exec-status","arguments":{"pid":int(sys.argv[1])}}, separators=(",",":")))' "$pid") || return 1
+
+  for ((attempt = 0; attempt < LIBVIRT_TIMEOUT; attempt++)); do
+    response=$(libvirt_qga "$domain" "$host" "$status_json") || return 1
+    if printf '%s' "$response" | python3 -c 'import json,sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+if "error" in d:
+    sys.exit(1)
+sys.exit(0 if (d.get("return") or {}).get("exited") else 1)'; then
+      printf '%s' "$response" | python3 -c 'import base64,json,sys
+try:
+    d = json.load(sys.stdin)
+except Exception as exc:
+    sys.stderr.write("invalid virsh guest-exec-status response: %s\n" % exc)
+    sys.exit(1)
+if "error" in d:
+    sys.stderr.write("virsh guest-exec-status error: %s\n" % d["error"])
+    sys.exit(1)
+r = d.get("return") or {}
+# Decode a base64 output field from the status response; absent or invalid
+# fields are treated as empty so a partial response cannot abort verification.
+def decoded(key):
+    value = r.get(key)
+    if not value:
+        return b""
+    try:
+        return base64.b64decode(value)
+    except Exception:
+        return b""
+sys.stdout.buffer.write(decoded("out-data"))
+sys.stderr.buffer.write(decoded("err-data"))
+sys.exit(int(r.get("exitcode", 1)))'
+      return $?
+    fi
+    sleep 0.1
+  done
+
+  printf 'vm-transfer: guest exec timed out on VM %s\n' "$id" >&2
+  return 1
+}
+
+# Dispatch a guest command to the backend selected for the target.
+# Args: id, use_stdin flag, then guest argv. Callers may include a `--`
+# separator: it is kept only for pve, where qm guest exec uses it to stop
+# option parsing, and dropped for the other backends.
+guest_exec() {
+  local id=$1 use_stdin=$2 backend
+  shift 2
+  backend=$(exec_backend_for "$id")
+  if [[ "$backend" != pve && ${1-} == -- ]]; then
+    shift
+  fi
+  case "$backend" in
+    pve)     guest_exec_pve "$id" "$use_stdin" "$@" ;;
+    ssh)     guest_exec_ssh "$id" "$@" ;;
+    libvirt) guest_exec_libvirt "$id" "$use_stdin" "$@" ;;
+    local)   guest_exec_local "$@" ;;
+    custom)  guest_exec_custom "$id" "$use_stdin" "$@" ;;
+    *)
+      printf 'vm-transfer: unknown exec backend for VM %s: %s\n' "$id" "$backend" >&2
+      return 1
+      ;;
+  esac
+}
+
+# Run a guest command and return its captured stdout.
+# Reports a concise error with the guest exit code on failure; used for fix-up
+# commands and manifest requests whose output is needed locally.
+qexec() {
+  local vm=$1 out rc=0
+  shift
+  out=$(guest_exec "$vm" 0 "$@") || rc=$?
+  if (( rc != 0 )); then
+    printf 'vm-transfer: guest exec failed on VM %s (exit %s)\n' "$vm" "$rc" >&2
+    return 1
+  fi
+  printf '%s' "$out"
+}
+
+# Run a guest command with stdin forwarded and discard its stdout.
+# Used for the per-chunk `cat >>` calls in the qga transport.
+qexec_stdin() {
+  local vm=$1 rc=0
+  shift
+  guest_exec "$vm" 1 "$@" >/dev/null || rc=$?
+  if (( rc != 0 )); then
+    printf 'vm-transfer: guest exec (stdin) failed on VM %s (exit %s)\n' "$vm" "$rc" >&2
+    return 1
+  fi
+}
+
+# Print a sorted manifest of a staged tree: relative path, tab, SHA-256.
+# LC_ALL=C keeps the order stable so this can be compared byte-for-byte with
+# the manifest produced in the guest or on the scp host.
+manifest_local() {
+  local root=$1
+  ( cd "$root" && find . -type f -printf '%P\n' | LC_ALL=C sort |
+    while IFS= read -r f; do
+      printf '%s\t%s\n' "$f" "$(sha256sum -- "$f" | cut -d' ' -f1)"
+    done )
+}
+
+# Wrap a shell snippet plus up to two arguments into `sh -c <snippet> sh <args>`.
+# Gives the remote side the same positional-argument convention used by the
+# guest-side commands.
+remote_cmd() {
+  if [[ $# -ge 3 ]]; then
+    printf 'sh -c %q sh %q %q' "$1" "$2" "$3"
+  else
+    printf 'sh -c %q sh %q' "$1" "$2"
+  fi
+}
+
+# Transfer through a shared virtiofs mount.
+# Args: id, user, destination, guest_stage, local_stage, source, source basename.
+# Stages locally under local_stage, copies from guest_stage into the destination
+# via the selected backend, fixes ownership/modes, then compares manifests.
+do_virtiofs() {
+  local id=$1 user=$2 dest=$3 guest_stage=$4 stage_root=$5 src=$6 base=$7
+  local stage="$stage_root/.vm-transfer-$UUID"
+  local payload="$stage/payload"
+  local gtarget="$guest_stage/.vm-transfer-$UUID/payload/$base"
+  local dtarget="$dest/$base"
+  local lman gman
+
+  workdir="$stage"
+  mkdir -p -- "$payload" || return 1
+  cp -RL -- "$src" "$payload/$base" || return 1
+
+  printf 'VM %s: staging through virtiofs\n' "$id"
+  qexec "$id" -- /bin/sh -c 'set -e; install -d -m 0755 -o "$2" -g "$2" "$1"; rm -rf -- "$3"; cp -RL -- "$4" "$3"' \
+    sh "$dest" "$user" "$dtarget" "$gtarget" || return 1
+  qexec "$id" -- /bin/sh -c "$GUEST_FIX" sh "$dtarget" "$user" || return 1
+
+  lman=$(manifest_local "$payload") || return 1
+  gman=$(qexec "$id" -- /bin/sh -c "$GUEST_MANIFEST" sh "$dtarget" "$dest") || return 1
+  if [[ "$lman" != "$gman" ]]; then
+    printf 'VM %s: verification failed; source kept\n' "$id" >&2
+    return 1
+  fi
+
+  finish_success "$id" "$src"
+}
+
+# Transfer by streaming file contents through the guest-exec backend.
+# Args: id, user, destination, source, source basename.
+# Recreates the directory tree, appends each file in chunk-sized pieces via
+# stdin, fixes ownership/modes, then compares manifests. The libvirt backend
+# caps the chunk size because virsh passes the guest-exec JSON as one argument.
+do_qga() {
+  local id=$1 user=$2 dest=$3 src=$4 base=$5
+  local tmp="$WORKROOT/vm-transfer-$UUID"
+  local payload="$tmp/payload"
+  local dtarget="$dest/$base"
+  local lman gman d rel f size blocks offset backend chunk
+
+  workdir="$tmp"
+  mkdir -p -- "$payload" || return 1
+  cp -RL -- "$src" "$payload/$base" || return 1
+
+  backend=$(exec_backend_for "$id")
+  chunk=$CHUNK
+  if [[ "$backend" == libvirt && $chunk -gt 90000 ]]; then
+    chunk=90000
+  fi
+  printf 'VM %s: streaming through %s backend\n' "$id" "$backend"
+  qexec "$id" -- /bin/sh -c 'set -e; install -d -m 0755 -o "$2" -g "$2" "$1"; rm -rf -- "$3"' \
+    sh "$dest" "$user" "$dtarget" || return 1
+
+  while IFS= read -r -d '' d; do
+    rel=${d#"$payload"}
+    rel=${rel#/}
+    [[ -n "$rel" ]] || continue
+    qexec "$id" -- /bin/sh -c 'mkdir -p -- "$1"' sh "$dest/$rel" || return 1
+  done < <(find "$payload/$base" -type d -print0)
+
+  while IFS= read -r -d '' f; do
+    rel=${f#"$payload"}
+    rel=${rel#/}
+    qexec "$id" -- /bin/sh -c ': > "$1"' sh "$dest/$rel" || return 1
+    size=$(stat -c %s "$f") || return 1
+    blocks=$(( (size + chunk - 1) / chunk ))
+    for ((offset = 0; offset < blocks; offset++)); do
+      qexec_stdin "$id" -- /bin/sh -c 'cat >> "$1"' sh "$dest/$rel" \
+        < <(dd if="$f" bs="$chunk" skip="$offset" count=1 status=none) || return 1
+    done
+  done < <(find "$payload/$base" -type f -print0)
+
+  qexec "$id" -- /bin/sh -c "$GUEST_FIX" sh "$dtarget" "$user" || return 1
+
+  lman=$(manifest_local "$payload") || return 1
+  gman=$(qexec "$id" -- /bin/sh -c "$GUEST_MANIFEST" sh "$dtarget" "$dest") || return 1
+  if [[ "$lman" != "$gman" ]]; then
+    printf 'VM %s: verification failed; source kept\n' "$id" >&2
+    return 1
+  fi
+
+  finish_success "$id" "$src"
+}
+
+# Transfer through scp to a plain SSH host.
+# Args: id, user, destination, source, source basename.
+# Prepares the destination, copies the staged tree, fixes ownership/modes
+# remotely, then compares manifests.
+do_scp() {
+  local id=$1 user=$2 dest=$3 src=$4 base=$5
+  local host
+  local tmp="$WORKROOT/vm-transfer-$UUID"
+  local payload="$tmp/payload"
+  local target="$dest/$base"
+  local lman rman
+
+  host=$(scp_host_for "$id")
+  [[ -n "$host" ]] || { printf 'vm-transfer: no scp host configured for VM %s\n' "$id" >&2; return 1; }
+
+  workdir="$tmp"
+  mkdir -p -- "$payload" || return 1
+  cp -RL -- "$src" "$payload/$base" || return 1
+
+  printf 'VM %s: copying with quiet scp\n' "$id"
+  ssh -o BatchMode=yes -q "$host" \
+    "mkdir -p -- $(printf '%q' "$dest") && rm -rf -- $(printf '%q' "$target")" || return 1
+  scp -q -r -- "$payload/$base" "$host:$dest/" || return 1
+  ssh -o BatchMode=yes -q "$host" \
+    "$(remote_cmd "$GUEST_FIX" "$target" "$user")" || return 1
+
+  lman=$(manifest_local "$payload") || return 1
+  rman=$(ssh -o BatchMode=yes -q "$host" \
+    "$(remote_cmd "$REMOTE_MANIFEST" "$target" "$dest")") || return 1
+  if [[ "$lman" != "$rman" ]]; then
+    printf 'VM %s: verification failed; source kept\n' "$id" >&2
+    return 1
+  fi
+
+  finish_success "$id" "$src"
+}
+
+# Parse CLI options, load the config, and route to --list, --ui-settings, or a transport.
+# Resolves the target by numeric ID or case-insensitive name, validates source
+# and destination, and sets the UUID/workdir before dispatch.
+main() {
+  local list=0
+
+  while (( $# )); do
+    case "$1" in
+      --config)
+        (( $# >= 2 )) || die '--config requires a path'
+        [[ -n "$2" ]] || die '--config requires a non-empty path'
+        CONFIG_PATH=$2
+        shift 2
+        ;;
+      --config=*)
+        CONFIG_PATH=${1#*=}
+        [[ -n "$CONFIG_PATH" ]] || die '--config requires a non-empty path'
+        shift
+        ;;
+      --list)
+        list=1
+        shift
+        ;;
+      --ui-settings)
+        UI_SETTINGS=1
+        shift
+        ;;
+      --copy)
+        KEEP_SOURCE=1
+        shift
+        ;;
+      --)
+        shift
+        break
+        ;;
+      -*)
+        usage
+        exit 2
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+
+  (( list && KEEP_SOURCE )) && die '--copy and --list cannot be combined'
+  (( UI_SETTINGS && KEEP_SOURCE )) && die '--copy and --ui-settings cannot be combined'
+  (( UI_SETTINGS && list )) && die '--list and --ui-settings cannot be combined'
+  load_config
+
+  if (( list )); then
+    (( $# == 0 )) || die '--list takes no arguments'
+    list_targets
+    return 0
+  fi
+
+  if (( UI_SETTINGS )); then
+    (( $# == 0 )) || die '--ui-settings takes no arguments'
+    show_ui_settings
+    return 0
+  fi
+
+  (( $# >= 2 && $# <= 3 )) || { usage; exit 2; }
+  local key=$1 src=$2 dest_override=${3-}
+  local id user dest mode guest_stage stage_root base
+
+  if [[ "$key" =~ ^[0-9]+$ ]]; then
+    id=$key
+  else
+    id=${NAME2ID[${key,,}]-}
+  fi
+  [[ -n "$id" && -n "${CFG_USER[$id]-}" ]] || die "unknown VM: $key"
+
+  user=${CFG_USER[$id]}
+  dest=${dest_override:-${CFG_DEST[$id]}}
+  mode=${CFG_MODE[$id]}
+  guest_stage=${CFG_GUEST_STAGE[$id]-}
+  stage_root=${CFG_LOCAL_STAGE[$id]-}
+
+  [[ "$dest" == /* ]] || die "destination must be an absolute path: $dest"
+  [[ -e "$src" ]] || die "source does not exist: $src"
+  [[ -f "$src" || -d "$src" || -L "$src" ]] || die "source must be a file, directory, or symlink: $src"
+  base=$(basename -- "$src")
+  [[ -n "$base" && "$base" != . && "$base" != .. ]] || die "invalid source basename"
+
+  UUID=$(cat /proc/sys/kernel/random/uuid)
+  mkdir -p -- "$WORKROOT" || die "cannot create $WORKROOT"
+  case "$src" in
+    "$WORKROOT"/*) die "source is inside the work directory" ;;
+  esac
+  if [[ "$mode" == virtiofs ]]; then
+    case "$src" in
+      "$stage_root"/*) die "source is inside the staging tree" ;;
+    esac
+  fi
+
+  case "$mode" in
+    virtiofs) do_virtiofs "$id" "$user" "$dest" "$guest_stage" "$stage_root" "$src" "$base" ;;
+    qga)      do_qga "$id" "$user" "$dest" "$src" "$base" ;;
+    scp)      do_scp "$id" "$user" "$dest" "$src" "$base" ;;
+    *)        die "unknown transport mode for VM $id: $mode" ;;
+  esac
+}
+
+main "$@"

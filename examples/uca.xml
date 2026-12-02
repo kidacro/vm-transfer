@@ -1,0 +1,255 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<actions>
+<action>
+	<icon>utilities-terminal</icon>
+	<name>Open Terminal Here</name>
+	<submenu></submenu>
+	<unique-id>1786155278535220-1</unique-id>
+	<command>exo-open --working-directory %f --launch TerminalEmulator</command>
+	<description>Example for a custom action</description>
+	<range></range>
+	<patterns>*</patterns>
+	<startup-notify/>
+	<directories/>
+</action>
+<!-- BEGIN vm-transfer generated -->
+<action>
+	<icon>network-server</icon>
+	<name>web (101)</name>
+	<submenu>Move to VM</submenu>
+	<unique-id>1787000000101</unique-id>
+	<command>/usr/local/bin/vm-transfer-thunar move web %F</command>
+	<description>Move selected items to VM web; sources deleted after verification</description>
+	<range></range>
+	<patterns>*</patterns>
+	<startup-notify/>
+	<directories/>
+	<other-files/>
+	<text-files/>
+	<image-files/>
+	<audio-files/>
+	<video-files/>
+</action>
+<action>
+	<icon>network-server</icon>
+	<name>media (102)</name>
+	<submenu>Move to VM</submenu>
+	<unique-id>1787000000102</unique-id>
+	<command>/usr/local/bin/vm-transfer-thunar move media %F</command>
+	<description>Move selected items to VM media; sources deleted after verification</description>
+	<range></range>
+	<patterns>*</patterns>
+	<startup-notify/>
+	<directories/>
+	<other-files/>
+	<text-files/>
+	<image-files/>
+	<audio-files/>
+	<video-files/>
+</action>
+<action>
+	<icon>network-server</icon>
+	<name>backup (103)</name>
+	<submenu>Move to VM</submenu>
+	<unique-id>1787000000103</unique-id>
+	<command>/usr/local/bin/vm-transfer-thunar move backup %F</command>
+	<description>Move selected items to VM backup; sources deleted after verification</description>
+	<range></range>
+	<patterns>*</patterns>
+	<startup-notify/>
+	<directories/>
+	<other-files/>
+	<text-files/>
+	<image-files/>
+	<audio-files/>
+	<video-files/>
+</action>
+<action>
+	<icon>network-server</icon>
+	<name>guest (104)</name>
+	<submenu>Move to VM</submenu>
+	<unique-id>1787000000104</unique-id>
+	<command>/usr/local/bin/vm-transfer-thunar move guest %F</command>
+	<description>Move selected items to VM guest; sources deleted after verification</description>
+	<range></range>
+	<patterns>*</patterns>
+	<startup-notify/>
+	<directories/>
+	<other-files/>
+	<text-files/>
+	<image-files/>
+	<audio-files/>
+	<video-files/>
+</action>
+<action>
+	<icon>network-server</icon>
+	<name>localbox (105)</name>
+	<submenu>Move to VM</submenu>
+	<unique-id>1787000000105</unique-id>
+	<command>/usr/local/bin/vm-transfer-thunar move localbox %F</command>
+	<description>Move selected items to VM localbox; sources deleted after verification</description>
+	<range></range>
+	<patterns>*</patterns>
+	<startup-notify/>
+	<directories/>
+	<other-files/>
+	<text-files/>
+	<image-files/>
+	<audio-files/>
+	<video-files/>
+</action>
+<action>
+	<icon>network-server</icon>
+	<name>vm (106)</name>
+	<submenu>Move to VM</submenu>
+	<unique-id>1787000000106</unique-id>
+	<command>/usr/local/bin/vm-transfer-thunar move vm %F</command>
+	<description>Move selected items to VM vm; sources deleted after verification</description>
+	<range></range>
+	<patterns>*</patterns>
+	<startup-notify/>
+	<directories/>
+	<other-files/>
+	<text-files/>
+	<image-files/>
+	<audio-files/>
+	<video-files/>
+</action>
+<action>
+	<icon>network-server</icon>
+	<name>customvm (107)</name>
+	<submenu>Move to VM</submenu>
+	<unique-id>1787000000107</unique-id>
+	<command>/usr/local/bin/vm-transfer-thunar move customvm %F</command>
+	<description>Move selected items to VM customvm; sources deleted after verification</description>
+	<range></range>
+	<patterns>*</patterns>
+	<startup-notify/>
+	<directories/>
+	<other-files/>
+	<text-files/>
+	<image-files/>
+	<audio-files/>
+	<video-files/>
+</action>
+<action>
+	<icon>network-server</icon>
+	<name>web (101)</name>
+	<submenu>Copy to VM</submenu>
+	<unique-id>1787000001101</unique-id>
+	<command>/usr/local/bin/vm-transfer-thunar copy web %F</command>
+	<description>Copy selected items to VM web; sources kept after verification</description>
+	<range></range>
+	<patterns>*</patterns>
+	<startup-notify/>
+	<directories/>
+	<other-files/>
+	<text-files/>
+	<image-files/>
+	<audio-files/>
+	<video-files/>
+</action>
+<action>
+	<icon>network-server</icon>
+	<name>media (102)</name>
+	<submenu>Copy to VM</submenu>
+	<unique-id>1787000001102</unique-id>
+	<command>/usr/local/bin/vm-transfer-thunar copy media %F</command>
+	<description>Copy selected items to VM media; sources kept after verification</description>
+	<range></range>
+	<patterns>*</patterns>
+	<startup-notify/>
+	<directories/>
+	<other-files/>
+	<text-files/>
+	<image-files/>
+	<audio-files/>
+	<video-files/>
+</action>
+<action>
+	<icon>network-server</icon>
+	<name>backup (103)</name>
+	<submenu>Copy to VM</submenu>
+	<unique-id>1787000001103</unique-id>
+	<command>/usr/local/bin/vm-transfer-thunar copy backup %F</command>
+	<description>Copy selected items to VM backup; sources kept after verification</description>
+	<range></range>
+	<patterns>*</patterns>
+	<startup-notify/>
+	<directories/>
+	<other-files/>
+	<text-files/>
+	<image-files/>
+	<audio-files/>
+	<video-files/>
+</action>
+<action>
+	<icon>network-server</icon>
+	<name>guest (104)</name>
+	<submenu>Copy to VM</submenu>
+	<unique-id>1787000001104</unique-id>
+	<command>/usr/local/bin/vm-transfer-thunar copy guest %F</command>
+	<description>Copy selected items to VM guest; sources kept after verification</description>
+	<range></range>
+	<patterns>*</patterns>
+	<startup-notify/>
+	<directories/>
+	<other-files/>
+	<text-files/>
+	<image-files/>
+	<audio-files/>
+	<video-files/>
+</action>
+<action>
+	<icon>network-server</icon>
+	<name>localbox (105)</name>
+	<submenu>Copy to VM</submenu>
+	<unique-id>1787000001105</unique-id>
+	<command>/usr/local/bin/vm-transfer-thunar copy localbox %F</command>
+	<description>Copy selected items to VM localbox; sources kept after verification</description>
+	<range></range>
+	<patterns>*</patterns>
+	<startup-notify/>
+	<directories/>
+	<other-files/>
+	<text-files/>
+	<image-files/>
+	<audio-files/>
+	<video-files/>
+</action>
+<action>
+	<icon>network-server</icon>
+	<name>vm (106)</name>
+	<submenu>Copy to VM</submenu>
+	<unique-id>1787000001106</unique-id>
+	<command>/usr/local/bin/vm-transfer-thunar copy vm %F</command>
+	<description>Copy selected items to VM vm; sources kept after verification</description>
+	<range></range>
+	<patterns>*</patterns>
+	<startup-notify/>
+	<directories/>
+	<other-files/>
+	<text-files/>
+	<image-files/>
+	<audio-files/>
+	<video-files/>
+</action>
+<action>
+	<icon>network-server</icon>
+	<name>customvm (107)</name>
+	<submenu>Copy to VM</submenu>
+	<unique-id>1787000001107</unique-id>
+	<command>/usr/local/bin/vm-transfer-thunar copy customvm %F</command>
+	<description>Copy selected items to VM customvm; sources kept after verification</description>
+	<range></range>
+	<patterns>*</patterns>
+	<startup-notify/>
+	<directories/>
+	<other-files/>
+	<text-files/>
+	<image-files/>
+	<audio-files/>
+	<video-files/>
+</action>
+<!-- END vm-transfer generated -->
+</actions>
